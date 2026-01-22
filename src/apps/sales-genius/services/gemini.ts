@@ -43,7 +43,24 @@ export const sendMessageToGemini = async (
     if (audio) {
       // Extract MIME type dynamically
       const mimeMatch = audio.match(/data:([^;]+);/);
-      const mimeType = mimeMatch ? mimeMatch[1] : 'audio/wav';
+      let mimeType = mimeMatch ? mimeMatch[1] : 'audio/wav';
+      
+      // Gemini API支持的音频格式列表
+      const supportedAudioTypes = [
+        'audio/wav',
+        'audio/mp3',
+        'audio/mpeg',
+        'audio/aac',
+        'audio/ogg',
+        'audio/flac'
+      ];
+      
+      // 如果检测到不支持的MIME类型，尝试映射到支持的类型
+      if (!supportedAudioTypes.includes(mimeType)) {
+        console.warn(`不支持的音频MIME类型: ${mimeType}，尝试使用 audio/wav`);
+        mimeType = 'audio/wav';
+      }
+      
       const cleanAudioBase64 = audio.split(',')[1] || audio;
 
       parts.push({

@@ -1,6 +1,6 @@
 /**
  * Gemini API 代理服务
- * 通过 Vercel 边缘函数调用 Gemini API，解决中国大陆访问问题
+ * 直接调用 Gemini API，适用于开发环境
  */
 
 import { logUserAction } from './storageService';
@@ -40,44 +40,124 @@ interface GeminiResponse {
 }
 
 /**
- * 通过边缘函数调用 Gemini API
+ * 直接调用 Gemini API（开发环境）
  */
 export async function callGeminiAPI(request: GeminiGenerateContentRequest): Promise<GeminiResponse> {
-  const apiUrl = '/api/gemini';
+  // 获取 API Key
+  const apiKey = import.meta.env.VITE_API_KEY;
   
+  if (!apiKey) {
+    throw new Error('VITE_API_KEY 未配置。请在 .env 文件中设置 VITE_API_KEY。');
+  }
+
   try {
-    const response = await fetch(apiUrl, {
+    // 规范化 contents 格式
+    let normalizedContents: any[];
+    
+    if (typeof request.contents === 'string') {
+      normalizedContents = [{
+        role: 'user',
+        parts: [{ text: request.contents }]
+      }];
+    } else if (Array.isArray(request.contents)) {
+      normalizedContents = request.contents.map((item: any) => {
+        if (item.role && item.parts) {
+          return item;
+        } else if (item.text) {
+          return {
+            role: 'user',
+            parts: [{ text: item.text }]
+          };
+        } else if (item.parts) {
+          return {
+            role: 'user',
+            parts: item.parts
+          };
+        } else {
+          return {
+            role: 'user',
+            parts: Array.isArray(item) ? item : [item]
+          };
+        }
+      });
+    } else if (request.contents.parts) {
+      normalizedContents = [{
+        role: 'user',
+        parts: request.contents.parts
+      }];
+    } else {
+      normalizedContents = [{
+        role: 'user',
+        parts: [request.contents]
+      }];
+    }
+
+    // 构建 Gemini API 请求体
+    const requestBody: any = {
+      contents: normalizedContents,
+    };
+
+    // 处理 systemInstruction
+    if (request.config?.systemInstruction) {
+      if (typeof request.config.systemInstruction === 'string') {
+        requestBody.systemInstruction = {
+          parts: [{ text: request.config.systemInstruction }]
+        };
+      } else {
+        requestBody.systemInstruction = request.config.systemInstruction;
+      }
+    }
+
+    // 处理 generationConfig
+    const generationConfig: any = {};
+    if (request.config?.temperature !== undefined) {
+      generationConfig.temperature = request.config.temperature;
+    }
+    if (request.config?.responseMimeType) {
+      generationConfig.responseMimeType = request.config.responseMimeType;
+    }
+    if (request.config?.responseSchema) {
+      generationConfig.responseSchema = request.config.responseSchema;
+    }
+    if (Object.keys(generationConfig).length > 0) {
+      requestBody.generationConfig = generationConfig;
+    }
+
+    // 处理 tools
+    if (request.config?.tools) {
+      requestBody.tools = request.config.tools;
+    }
+
+    // 处理 thinkingConfig
+    if (request.config?.thinkingConfig) {
+      requestBody.thinkingConfig = request.config.thinkingConfig;
+    }
+
+    // 调用 Gemini API
+    const model = request.model || 'gemini-3-flash-preview';
+    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+    
+    const response = await fetch(geminiUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        model: request.model || 'gemini-3-flash-preview',
-        contents: request.contents,
-        config: request.config || {},
-      }),
+      body: JSON.stringify(requestBody),
     });
 
     if (!response.ok) {
-      // 对于 413 错误，提供更详细的错误信息
-      if (response.status === 413) {
-        throw new Error('413 Payload Too Large: 文件太大，即使使用 Supabase Storage 也无法处理。请尝试压缩文件或使用更小的文件。');
-      }
-      
-      // 尝试解析错误响应
       let errorMessage = `HTTP ${response.status}: ${response.statusText}`;
       try {
-        const errorData = await response.json();
-        errorMessage = errorData.error || errorMessage;
+        const responseClone = response.clone();
+        const errorData = await responseClone.json();
+        errorMessage = errorData.error?.message || errorData.error || errorMessage;
       } catch (e) {
-        // 如果无法解析 JSON，尝试读取文本
         try {
           const errorText = await response.text();
           if (errorText) {
             errorMessage = errorText;
           }
         } catch (textError) {
-          // 如果都失败了，使用默认错误信息
           console.error('无法解析错误响应:', textError);
         }
       }
@@ -87,7 +167,7 @@ export async function callGeminiAPI(request: GeminiGenerateContentRequest): Prom
 
     const data = await response.json();
     
-    // 转换响应格式以匹配 @google/genai 的响应格式
+    // 转换响应格式
     const firstCandidate = data.candidates?.[0];
     const text = firstCandidate?.content?.parts?.[0]?.text || '';
     
@@ -97,7 +177,6 @@ export async function callGeminiAPI(request: GeminiGenerateContentRequest): Prom
       if (storedUser) {
         const user = JSON.parse(storedUser);
         if (user && user.id) {
-          // 简化的内容摘要，避免日志过大
           const contentSummary = JSON.stringify(request.contents).substring(0, 200);
           
           logUserAction(user.id, 'ai_service_usage', {
@@ -119,7 +198,7 @@ export async function callGeminiAPI(request: GeminiGenerateContentRequest): Prom
       candidates: data.candidates || [],
     };
   } catch (error) {
-    console.error('Gemini Proxy Error:', error);
+    console.error('Gemini API Error:', error);
     
     // 记录失败日志
     try {
@@ -141,20 +220,14 @@ export async function callGeminiAPI(request: GeminiGenerateContentRequest): Prom
     
     // 提供更友好的错误信息
     if (error instanceof Error) {
-      if (error.message.includes('API Key')) {
-        throw new Error('API Key 未配置。请在 Vercel 环境变量中设置 VITE_API_KEY，然后重新部署应用。');
-      }
-      if (error.message.includes('401') || error.message.includes('unauthorized')) {
-        throw new Error('API Key 无效。请检查 Vercel 环境变量中的 VITE_API_KEY 是否正确。');
+      if (error.message.includes('API Key') || error.message.includes('401')) {
+        throw new Error('API Key 无效。请检查 .env 文件中的 VITE_API_KEY 是否正确。');
       }
       if (error.message.includes('403') || error.message.includes('forbidden')) {
         throw new Error('API Key 权限不足或被限制。请检查 Google Cloud Console 中的 API Key 设置。');
       }
       if (error.message.includes('429') || error.message.includes('quota')) {
         throw new Error('API 调用次数已达上限。请稍后再试或检查 API 配额。');
-      }
-      if (error.message.includes('413') || error.message.includes('Payload Too Large') || error.message.includes('too large')) {
-        throw new Error('文件太大，无法处理。请尝试压缩文件或使用更小的文件（建议小于 50MB）。');
       }
     }
     
@@ -183,4 +256,3 @@ export interface GenerateContentResponse {
     };
   }>;
 }
-
